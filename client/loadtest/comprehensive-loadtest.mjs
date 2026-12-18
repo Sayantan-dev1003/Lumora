@@ -171,7 +171,7 @@ async function connectMany(testUsers, boardIdSelector, parallelism = CONNECT_PAR
 async function functionalSecurityTests() {
   const owner = users[0];
   const member = users[1];
-  const foreign = users[10];
+  const foreign = users[USERS_PER_BOARD];
   const tests = [];
   const record = (name, passed, details = {}) => tests.push({ name, passed: Boolean(passed), ...details });
 
@@ -260,7 +260,7 @@ async function functionalSecurityTests() {
 async function socketRoomIsolationTest() {
   const boardUsers = users.slice(0, USERS_PER_BOARD);
   const joined = await connectMany(boardUsers, (user) => user.boardId, USERS_PER_BOARD);
-  if (joined.connected.length !== 10) {
+  if (joined.connected.length !== USERS_PER_BOARD) {
     joined.connected.forEach((item) => item.close());
     return { passed: false, connected: joined.connected.length, failures: joined.failures };
   }
@@ -532,8 +532,8 @@ async function runDistributedSocketLevel(level) {
 
   const probes = groups.map((group, boardIndex) => {
     const title = "DIST-" + level + "-" + boardIndex + "-" + Date.now();
-    const adminSocket = connection.connected[boardIndex * 10];
-    const memberSocket = connection.connected[boardIndex * 10 + 1];
+    const adminSocket = connection.connected[boardIndex * USERS_PER_BOARD];
+    const memberSocket = connection.connected[boardIndex * USERS_PER_BOARD + 1];
     adminSocket.starts.set(title, performance.now());
     memberSocket.starts.set(title, performance.now());
     return { group, boardIndex, title, admin: group[0], member: group[1] };
