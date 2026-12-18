@@ -5,13 +5,18 @@ const jwt = require("jsonwebtoken");
 
 const prisma = new PrismaClient();
 const COUNT = Number(process.env.LOADTEST_USERS || 2000);
-const PER_BOARD = 10;
+const BOARD_COUNT = Number(process.env.LOADTEST_BOARD_COUNT || 100);
+if (!Number.isInteger(COUNT) || COUNT < 20) throw new Error("LOADTEST_USERS must be an integer >= 20");
+if (!Number.isInteger(BOARD_COUNT) || BOARD_COUNT < 1 || COUNT % BOARD_COUNT !== 0) {
+  throw new Error("LOADTEST_BOARD_COUNT must be a positive divisor of LOADTEST_USERS");
+}
+const PER_BOARD = COUNT / BOARD_COUNT;
 const prefix = "lumora-load-" + Date.now() + "-";
 const secret = process.env.JWT_SECRET;
 const fixturePath = process.env.LOADTEST_FIXTURE || "/tmp/lumora-loadtest-fixture.json";
 
 if (!secret) throw new Error("JWT_SECRET is required");
-if (COUNT % PER_BOARD !== 0) throw new Error("LOADTEST_USERS must be divisible by 10");
+if (PER_BOARD < 2) throw new Error("Each benchmark board needs at least two users");
 
 async function main() {
   const now = new Date();
