@@ -24,6 +24,7 @@ function percentile(values, pct) {
 function connectUser(user, starts, latencySamples) {
   return new Promise((resolve) => {
     const startedAt = performance.now();
+    const receivedTitles = new Set();
     const socket = io(baseUrl, {
       transports: ["websocket"],
       reconnection: false,
@@ -39,18 +40,17 @@ function connectUser(user, starts, latencySamples) {
     socket.on("task_created", (task) => {
       if (!task || !task.title || !starts.has(task.title)) return;
       latencySamples.push(performance.now() - starts.get(task.title));
-      const received = socket.data.receivedTitles;
-      received.add(task.title);
+      receivedTitles.add(task.title);
     });
 
     socket.once("connect", () => {
       clearTimeout(timeout);
-      socket.data.receivedTitles = new Set();
       socket.emit("join_board", { boardId: user.boardId });
       resolve({
         ok: true,
         socket,
         user,
+        receivedTitles,
         connectMs: performance.now() - startedAt,
       });
     });
@@ -89,18 +89,16 @@ async function runLevel(level) {
     };
   }
 
-  // join_board performs an asynchronous database membership lookup and has no ACK event.
-  // Allow those membership checks to complete before exercising task broadcasts.
-  await sleep(1200);
+  // join_board performs an asynchronous DB membership lookup and has no ACK event.
+  // Authorized event receipt below verifies that the clients actually joined.
+  await sleep(1500);
 
-  const taskStarts = new Map();
   const requests = await Promise.all(
     connected.map(async (item, index) => {
       const user = item.user;
       const title = "LT-" + level + "-" + user.userId + "-" + index;
       const startedAt = performance.now();
       starts.set(title, startedAt);
-      taskStarts.set(title, startedAt);
 
       try {
         const response = await fetch(baseUrl + "/api/tasks", {
@@ -142,6 +140,8 @@ async function runLevel(level) {
   const successfulRequests = requests.filter((request) => request.ok);
   const apiLatencies = requests.map((request) => request.latencyMs);
 
+  // Admins should receive all events on their board; members receive only
+  // events for tasks they created/are assigned to, matching canViewTask().
   const expectedByUser = new Map();
   for (const item of connected) {
     if (item.user.role === "admin") {
@@ -169,9 +169,10 @@ async function runLevel(level) {
   const eventDeadline = performance.now() + 12000;
   let receivedEvents = 0;
   while (performance.now() < eventDeadline) {
-    receivedEvents = connected.reduce((total, item) => {
-      return total + item.socket.data.receivedTitles.size;
-    }, 0);
+    receivedEvents = connected.reduce(
+      (total, item) => total + item.receivedTitles.size,
+      0
+    );
     if (receivedEvents >= expectedEvents) break;
     await sleep(100);
   }
@@ -179,9 +180,8 @@ async function runLevel(level) {
   const missing = [];
   for (const item of connected) {
     const expected = expectedByUser.get(item.user.userId) || new Set();
-    const received = item.socket.data.receivedTitles;
     for (const title of expected) {
-      if (!received.has(title)) {
+      if (!item.receivedTitles.has(title)) {
         missing.push({ userId: item.user.userId, title });
       }
     }
@@ -201,11 +201,11 @@ async function runLevel(level) {
     apiRequests: requests.length,
     apiSuccesses: successfulRequests.length,
     apiP95Ms: percentile(apiLatencies, 95),
-    apiRequestsPerSecond: Number((successfulRequests.length / durationSeconds).toFixed(2)),
+    endToEndRequestsPerSecond: Number((successfulRequests.length / durationSeconds).toFixed(2)),
     expectedAuthorizedEvents: expectedEvents,
     receivedUniqueEvents: receivedEvents,
-    eventDeliveryPct,
-    eventDeliveryP95Ms: percentile(eventLatencies, 95),
+    authorizedEventDeliveryPct: eventDeliveryPct,
+    requestToEventP95Ms: percentile(eventLatencies, 95),
     missingAuthorizedEvents: missing.length,
     durationSeconds: Number(durationSeconds.toFixed(2)),
     failedConnections,
@@ -223,7 +223,7 @@ async function runLevel(level) {
 
 async function main() {
   if (!Array.isArray(allUsers) || allUsers.length < Math.max(...levels)) {
-    throw new Error("Fixture does not contain enough seeded users for the requested levels");
+    throw new Error("Fixture does not contain enough seeded users for requested levels");
   }
 
   const results = [];
@@ -236,12 +236,13 @@ async function main() {
   }
 
   const passed = results.filter((result) => result.passed);
+  const maxPassed = passed.length ? Math.max(...passed.map((result) => result.level)) : 0;
+  const maxResult = passed.find((result) => result.level === maxPassed);
+
   const summary = {
     benchmark: "Lumora authenticated Socket.IO + task-created event fan-out",
-    maxConcurrentUsersPassed: passed.length ? Math.max(...passed.map((result) => result.level)) : 0,
-    correspondingBoards: passed.length
-      ? passed.find((result) => result.level === Math.max(...passed.map((item) => item.level))).boards
-      : 0,
+    maxConcurrentUsersPassed: maxPassed,
+    correspondingBoards: maxResult ? maxResult.boards : 0,
     allRequestedLevelsPassed: results.length === levels.length && results.every((result) => result.passed),
     results,
   };
