@@ -27,7 +27,7 @@ async function mapLimit(items, limit, fn) {
   }));
 }
 
-async function connectSocket(user, join = true) {
+async function connectSocket(user, join = true, joinDense = false) {
   const started = performance.now();
   const socket = io(BASE, {
     transports: ["websocket"], reconnection: false, timeout: 15000,
@@ -51,6 +51,7 @@ async function connectSocket(user, join = true) {
     socket.once("connect", () => {
       clearTimeout(timer);
       if (join) socket.emit("join_board", { boardId: user.boardId });
+      if (joinDense) socket.emit("join_board", { boardId: user.denseBoardId });
       resolve({ ok: true, connectMs: performance.now() - started });
     });
     socket.once("connect_error", (error) => {
@@ -201,6 +202,120 @@ async function runLoadLevel(level) {
   return report;
 }
 
+async function httpBurstTests() {
+  const user = allUsers[0];
+  const count = Number(process.env.HTTP_BURST_REQUESTS || 500);
+  const limit = Number(process.env.HTTP_BURST_CONCURRENCY || 50);
+  const paths = [
+    "/health",
+    "/api/boards?page=1&limit=10",
+    "/api/tasks?boardId=" + user.boardId + "&page=1&limit=10",
+    "/api/dashboard",
+  ];
+  const results = [];
+
+  for (const path of paths) {
+    const latencies = [];
+    const failures = [];
+    const started = performance.now();
+    await mapLimit(Array.from({ length: count }, (_, i) => i), limit, async () => {
+      const t = performance.now();
+      try {
+        const r = await requestJson(path, { user });
+        latencies.push(performance.now() - t);
+        if (r.status < 200 || r.status >= 300) {
+          failures.push({ status: r.status, body: r.raw.slice(0, 200) });
+        }
+      } catch (error) {
+        failures.push({ error: String(error) });
+      }
+    });
+    const duration = (performance.now() - started) / 1000;
+    results.push({
+      path,
+      requests: count,
+      concurrency: limit,
+      successes: count - failures.length,
+      failures: failures.length,
+      p50Ms: pct(latencies, 50),
+      p95Ms: pct(latencies, 95),
+      p99Ms: pct(latencies, 99),
+      requestsPerSecond: Number(((count - failures.length) / duration).toFixed(2)),
+      durationSeconds: Number(duration.toFixed(2)),
+      sampleFailures: failures.slice(0, 5),
+    });
+  }
+
+  return {
+    totalRequests: count * paths.length,
+    passed: results.every((r) => r.failures === 0),
+    results,
+  };
+}
+
+async function denseBoardTest() {
+  const users = allUsers;
+  const started = performance.now();
+  const connections = await Promise.all(users.map((user) => connectSocket(user, false, true)));
+  const connected = connections.filter((r) => r.ok);
+  const failed = connections.filter((r) => !r.ok).map((r) => r.error);
+
+  if (connected.length !== users.length) {
+    connected.forEach((r) => r.socket.disconnect());
+    return {
+      passed: false,
+      connected: connected.length,
+      expected: users.length,
+      failedConnections: failed.slice(0, 10),
+    };
+  }
+
+  // All 2000 sockets request entry to one board; DB membership is checked for each.
+  await sleep(2500);
+  const admin = users[0];
+  const assignee = users[1];
+  const title = "DENSE-BOARD-" + Date.now();
+  connected[0].starts.set(title, performance.now());
+  connected[1].starts.set(title, performance.now());
+
+  const write = await requestJson("/api/tasks", {
+    user: admin,
+    method: "POST",
+    body: { title, listId: fixture.denseListId, assignedUserId: assignee.userId },
+  });
+
+  const eventDeadline = performance.now() + 15000;
+  while (performance.now() < eventDeadline) {
+    if (connected[0].received.has(title) && connected[1].received.has(title)) break;
+    await sleep(100);
+  }
+
+  const adminReceived = connected[0].received.has(title);
+  const assigneeReceived = connected[1].received.has(title);
+  let unauthorizedRecipients = 0;
+  for (let i = 2; i < connected.length; i++) {
+    if (connected[i].received.has(title)) unauthorizedRecipients++;
+  }
+
+  const report = {
+    usersOnOneBoard: users.length,
+    authenticatedConnections: connected.length,
+    connectionP95Ms: pct(connected.map((r) => r.connectMs), 95),
+    taskCreateStatus: write.status,
+    expectedAuthorizedRecipients: 2,
+    receivedAuthorizedRecipients: Number(adminReceived) + Number(assigneeReceived),
+    authorizedRecipientsCorrect: adminReceived && assigneeReceived,
+    unauthorizedRecipients: unauthorizedRecipients,
+    requestToEventP95Ms: pct(connected.flatMap((r) => r.eventTimes), 95),
+    elapsedMs: Number((performance.now() - started).toFixed(2)),
+    passed: connected.length === users.length && write.status === 201 &&
+      adminReceived && assigneeReceived && unauthorizedRecipients === 0,
+  };
+
+  connected.forEach((r) => r.socket.disconnect());
+  return report;
+}
+
 async function functionalSecurityTests() {
   const owner = allUsers[0], member = allUsers[1], foreign = allUsers[10];
   const out = [];
@@ -234,7 +349,7 @@ async function functionalSecurityTests() {
   const memberList = await requestJson("/api/lists", {
     user: member, method: "POST", body: { title: "member-list", boardId: member.boardId },
   });
-  add("Non-admin cannot create board list", memberList.status !== 201, {
+  add("Non-admin receives 403 when creating board list", memberList.status === 403, {
     status: memberList.status,
     note: memberList.status >= 500 ? "Rejected, but server returned 5xx instead of 4xx" : undefined,
   });
@@ -342,6 +457,9 @@ async function main() {
   console.log("=== FUNCTIONAL / SECURITY ===");
   const functional = await functionalSecurityTests();
   console.log(JSON.stringify(functional, null, 2));
+  console.log("=== HTTP BURST TESTS ===");
+  const httpBurst = await httpBurstTests();
+  console.log(JSON.stringify(httpBurst, null, 2));
   console.log("=== RECONNECT ===");
   const reconnect = await reconnectTest();
   console.log(JSON.stringify(reconnect, null, 2));
@@ -357,6 +475,9 @@ async function main() {
     console.log(JSON.stringify(r, null, 2));
     if (!r.passed) break;
   }
+  console.log("=== DENSE SINGLE-BOARD TEST ===");
+  const denseBoard = await denseBoardTest();
+  console.log(JSON.stringify(denseBoard, null, 2));
   const passed = loadResults.filter((r) => r.passed);
   const max = passed.length ? Math.max(...passed.map((r) => r.level)) : 0;
   const summary = {
@@ -367,9 +488,9 @@ async function main() {
     maxConcurrentAuthenticatedSocketsPassed: max,
     boardsAtMaximum: max / 10,
     allLoadLevelsPassed: loadResults.length === LEVELS.length && loadResults.every((r) => r.passed),
-    functional, reconnect, consistency, loadResults,
-    overallPass: functional.passed && reconnect.passed && consistency.passed &&
-      reconnect.passed && loadResults.length === LEVELS.length && loadResults.every((r) => r.passed),
+    functional, reconnect, consistency, httpBurst, denseBoard, loadResults,
+    overallPass: functional.passed && reconnect.passed && consistency.passed && httpBurst.passed &&
+      denseBoard.passed && loadResults.length === LEVELS.length && loadResults.every((r) => r.passed),
   };
   console.log("LUMORA_COMPREHENSIVE_SUMMARY=" + JSON.stringify(summary));
   fs.writeFileSync("/tmp/lumora-comprehensive-summary.json", JSON.stringify(summary, null, 2));
