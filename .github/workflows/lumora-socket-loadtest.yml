@@ -1,0 +1,94 @@
+name: Lumora Socket.IO Load Test
+
+on:
+  push:
+    branches:
+      - chore/lumora-socket-loadtest
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  socket-loadtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: lumora
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d lumora"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/lumora?schema=public
+      JWT_SECRET: lumora-ci-load-test-secret-not-for-production
+      CLIENT_URL: http://localhost:8080
+      NODE_ENV: production
+      PORT: 5000
+      LOADTEST_FIXTURE: /tmp/lumora-loadtest-fixture.json
+    steps:
+      - name: Checkout isolated benchmark branch
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install backend dependencies
+        run: npm ci --prefix server
+
+      - name: Install frontend dependencies
+        run: npm ci --prefix client
+
+      - name: Generate Prisma client and apply migrations
+        working-directory: server
+        run: |
+          npx prisma generate
+          npx prisma migrate deploy
+
+      - name: Build backend
+        working-directory: server
+        run: npm run build
+
+      - name: Start API and Socket.IO server
+        run: |
+          cd server
+          nohup npm start > /tmp/lumora-server.log 2>&1 &
+          echo $! > /tmp/lumora-server.pid
+
+      - name: Wait for API health check
+        run: |
+          for attempt in $(seq 1 45); do
+            if curl --fail --silent http://127.0.0.1:5000/health; then
+              echo
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/lumora-server.log
+          exit 1
+
+      - name: Seed disposable benchmark users and boards
+        run: node server/scripts/seed-socket-loadtest.cjs
+
+      - name: Run authenticated Socket.IO load test
+        run: node client/loadtest/socket-loadtest.mjs
+
+      - name: Upload benchmark logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumora-socket-loadtest-logs
+          path: |
+            /tmp/lumora-server.log
+            /tmp/lumora-loadtest-fixture.json
+          if-no-files-found: ignore
