@@ -22,9 +22,8 @@ app.use(cors({
 }));
 app.use(helmet());
 app.use(morgan("dev"));
-if (process.env.NODE_ENV !== "production") {
-  app.use(globalLimiter);
-}
+// Enforce the global rate limiter in production as well as non-production.
+app.use(globalLimiter);
 app.use(express.json({ limit: "10kb" }));
 app.use(sanitizeInput);
 app.use(cookieParser());
