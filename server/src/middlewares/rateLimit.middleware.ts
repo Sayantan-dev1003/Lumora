@@ -1,9 +1,16 @@
 import rateLimit from "express-rate-limit";
 
-// Global Rate Limiter: 100 requests per 15 minutes
+// Global Rate Limiter: 100 requests per minute by default. The environment
+// override exists for controlled synthetic benchmarks; cap it to avoid accidental
+// unbounded limits in deployed environments.
+const configuredGlobalLimit = Number.parseInt(process.env.GLOBAL_RATE_LIMIT_MAX || '100', 10);
+const globalLimit = Number.isInteger(configuredGlobalLimit) && configuredGlobalLimit > 0
+    ? Math.min(configuredGlobalLimit, 100000)
+    : 100;
+
 export const globalLimiter = rateLimit({
-    windowMs: 1 * 60 * 1000,
-    max: 100, // Limit each IP to 100 requests per windowMs
+    windowMs: 60 * 1000,
+    max: globalLimit,
     message: {
         success: false,
         message: "Too many requests from this IP, please try again after 15 minutes",
