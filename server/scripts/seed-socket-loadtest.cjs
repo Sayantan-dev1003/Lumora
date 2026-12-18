@@ -38,17 +38,14 @@ async function main() {
     const board = await prisma.board.create({
       data: { title: "Load Test Board " + (boardIndex + 1), ownerId: owner.id },
     });
-
     await prisma.boardMember.createMany({
       data: group.map((user, index) => ({
         boardId: board.id, userId: user.id, role: index === 0 ? "admin" : "member",
       })),
     });
-
     const list = await prisma.list.create({
       data: { title: "Load Test Backlog", boardId: board.id, position: 1, creatorId: owner.id },
     });
-
     group.forEach((user, index) => fixtures.push({
       userId: user.id,
       token: jwt.sign({ userId: user.id }, secret, { expiresIn: "2h" }),
@@ -60,14 +57,48 @@ async function main() {
     }));
   }
 
+  // Separate dense collaboration board: every synthetic user is a member.
+  const denseBoard = await prisma.board.create({
+    data: { title: "Load Test Dense Board", ownerId: users[0].id },
+  });
+  await prisma.boardMember.createMany({
+    data: users.map((user, index) => ({
+      boardId: denseBoard.id,
+      userId: user.id,
+      role: index === 0 ? "admin" : "member",
+    })),
+  });
+  const denseList = await prisma.list.create({
+    data: {
+      title: "Dense Board Backlog",
+      boardId: denseBoard.id,
+      position: 1,
+      creatorId: users[0].id,
+    },
+  });
+
+  fixtures.forEach((fixture) => {
+    fixture.denseBoardId = denseBoard.id;
+    fixture.denseListId = denseList.id;
+  });
+
   fs.mkdirSync(path.dirname(fixturePath), { recursive: true });
   fs.writeFileSync(fixturePath, JSON.stringify({
-    users: fixtures, boardCount, usersPerBoard: PER_BOARD,
+    users: fixtures,
+    boardCount,
+    usersPerBoard: PER_BOARD,
+    denseBoardId: denseBoard.id,
+    denseListId: denseList.id,
+    denseBoardMembers: users.length,
   }, null, 2), { mode: 0o600 });
 
   console.log(JSON.stringify({
-    seededUsers: fixtures.length, seededBoards: boardCount,
-    usersPerBoard: PER_BOARD, syntheticOnly: true, fixturePath,
+    seededUsers: fixtures.length,
+    regularBoards: boardCount,
+    usersPerRegularBoard: PER_BOARD,
+    denseBoardMembers: users.length,
+    syntheticOnly: true,
+    fixturePath,
   }, null, 2));
 }
 
