@@ -4,19 +4,20 @@ const { PrismaClient } = require("@prisma/client");
 const jwt = require("jsonwebtoken");
 
 const prisma = new PrismaClient();
-const COUNT = 100;
+const COUNT = Number(process.env.LOADTEST_USERS || 2000);
 const PER_BOARD = 10;
 const prefix = "lumora-load-" + Date.now() + "-";
 const secret = process.env.JWT_SECRET;
 const fixturePath = process.env.LOADTEST_FIXTURE || "/tmp/lumora-loadtest-fixture.json";
 
 if (!secret) throw new Error("JWT_SECRET is required");
+if (COUNT % PER_BOARD !== 0) throw new Error("LOADTEST_USERS must be divisible by 10");
 
 async function main() {
   const now = new Date();
   const rows = Array.from({ length: COUNT }, (_, i) => ({
-    name: "Load User " + String(i + 1).padStart(3, "0"),
-    email: prefix + String(i + 1).padStart(3, "0") + "@example.test",
+    name: "Load User " + String(i + 1).padStart(4, "0"),
+    email: prefix + String(i + 1).padStart(4, "0") + "@example.test",
     password: "load-test-only-not-a-real-password",
     updatedAt: now,
   }));
@@ -27,71 +28,52 @@ async function main() {
     orderBy: { email: "asc" },
     select: { id: true, name: true, email: true },
   });
+  if (users.length !== COUNT) throw new Error("Seeded user count mismatch");
 
   const fixtures = [];
-  const boardIds = [];
-
-  for (let offset = 0; offset < users.length; offset += PER_BOARD) {
-    const group = users.slice(offset, offset + PER_BOARD);
+  const boardCount = COUNT / PER_BOARD;
+  for (let boardIndex = 0; boardIndex < boardCount; boardIndex++) {
+    const group = users.slice(boardIndex * PER_BOARD, (boardIndex + 1) * PER_BOARD);
     const owner = group[0];
-
     const board = await prisma.board.create({
-      data: {
-        title: "Load Test Board " + (boardIds.length + 1),
-        ownerId: owner.id,
-      },
+      data: { title: "Load Test Board " + (boardIndex + 1), ownerId: owner.id },
     });
-    boardIds.push(board.id);
 
     await prisma.boardMember.createMany({
       data: group.map((user, index) => ({
-        boardId: board.id,
-        userId: user.id,
-        role: index === 0 ? "admin" : "member",
+        boardId: board.id, userId: user.id, role: index === 0 ? "admin" : "member",
       })),
     });
 
     const list = await prisma.list.create({
-      data: {
-        title: "Load Test Backlog",
-        boardId: board.id,
-        position: 1,
-        creatorId: owner.id,
-      },
+      data: { title: "Load Test Backlog", boardId: board.id, position: 1, creatorId: owner.id },
     });
 
-    for (let index = 0; index < group.length; index++) {
-      const user = group[index];
-      fixtures.push({
-        userId: user.id,
-        token: jwt.sign({ userId: user.id }, secret, { expiresIn: "1h" }),
-        boardId: board.id,
-        listId: list.id,
-        role: index === 0 ? "admin" : "member",
-      });
-    }
+    group.forEach((user, index) => fixtures.push({
+      userId: user.id,
+      token: jwt.sign({ userId: user.id }, secret, { expiresIn: "2h" }),
+      boardId: board.id,
+      listId: list.id,
+      role: index === 0 ? "admin" : "member",
+      boardIndex,
+      memberIndex: index,
+    }));
   }
 
   fs.mkdirSync(path.dirname(fixturePath), { recursive: true });
-  fs.writeFileSync(
-    fixturePath,
-    JSON.stringify({ users: fixtures, boardCount: boardIds.length }, null, 2),
-    { mode: 0o600 }
-  );
+  fs.writeFileSync(fixturePath, JSON.stringify({
+    users: fixtures, boardCount, usersPerBoard: PER_BOARD,
+  }, null, 2), { mode: 0o600 });
 
   console.log(JSON.stringify({
-    seededUsers: fixtures.length,
-    seededBoards: boardIds.length,
-    usersPerBoard: PER_BOARD,
-    fixturePath,
+    seededUsers: fixtures.length, seededBoards: boardCount,
+    usersPerBoard: PER_BOARD, syntheticOnly: true, fixturePath,
   }, null, 2));
 }
 
-main()
-  .catch((error) => {
-    console.error(error);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    await prisma.$disconnect();
-  });
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(async () => {
+  await prisma.$disconnect();
+});
