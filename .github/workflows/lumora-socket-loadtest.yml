@@ -69,14 +69,15 @@ jobs:
       - name: Run backend Jest integration tests on an isolated schema
         run: |
           PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d lumora -c 'CREATE SCHEMA IF NOT EXISTS test;'
-          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' npx prisma migrate deploy --schema=server/prisma/schema.prisma
-          cat > server/.env.test <<'EOF'
+          cd server
+          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' npx prisma migrate deploy
+          cat > .env.test <<'EOF'
           DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test
           NODE_ENV=test
           JWT_SECRET=lumora-jest-only-secret
           CLIENT_URL=http://localhost:8080
           EOF
-          npm test --prefix server
+          npm test
 
       - name: Run frontend Vitest suite
         run: npm test --prefix client
