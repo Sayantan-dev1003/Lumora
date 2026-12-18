@@ -5,7 +5,8 @@ beforeAll(async () => {
         await prisma.$connect();
         console.log('Connected to test DB');
     } catch (error) {
-        console.warn('Failed to connect to DB in setup.', error);
+        console.error('Failed to connect to isolated test database.', error);
+        throw error;
     }
 });
 
@@ -29,6 +30,7 @@ export const clearDatabase = async () => {
         await prisma.board.deleteMany();
         await prisma.user.deleteMany();
     } catch (error) {
-        console.error('CRITICAL: Failed to clear database in tests:', error);
+        console.error('CRITICAL: Failed to clear isolated test database:', error);
+        throw error;
     }
 };
