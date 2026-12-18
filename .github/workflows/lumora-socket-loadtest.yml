@@ -35,13 +35,15 @@ jobs:
       PORT: 5000
       LOADTEST_FIXTURE: /tmp/lumora-loadtest-fixture.json
       LOADTEST_USERS: 2000
-      LOAD_LEVELS: 100,250,500,1000,1500,2000
+      LOADTEST_BOARD_COUNT: 100
+      LOAD_LEVELS: 100,200,500,1000,1500,2000
       DENSE_LEVELS: 100,500,1000,1500,2000
       SOAK_CLIENTS: 500
       SOAK_SECONDS: 45
       HTTP_BURST_REQUESTS: 500
       HTTP_BURST_CONCURRENCY: 50
       NODE_OPTIONS: --max-old-space-size=4096
+      GLOBAL_RATE_LIMIT_MAX: 10000
     steps:
       - name: Checkout isolated benchmark branch
         uses: actions/checkout@v4
@@ -52,10 +54,10 @@ jobs:
           node-version: 22
 
       - name: Install backend dependencies
-        run: npm ci --prefix server
+        run: npm ci --include=dev --prefix server
 
       - name: Install frontend dependencies
-        run: npm ci --prefix client
+        run: npm ci --include=dev --prefix client
 
       - name: Generate Prisma client and apply public schema migrations
         working-directory: server
@@ -69,15 +71,16 @@ jobs:
       - name: Run backend Jest integration tests on an isolated schema
         run: |
           PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d lumora -c 'CREATE SCHEMA IF NOT EXISTS test;'
-          cd server
-          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' npx prisma migrate deploy
-          cat > .env.test <<'EOF'
+          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' npx prisma migrate deploy --schema=server/prisma/schema.prisma
+          cat > server/.env.test <<'EOF'
           DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test
           NODE_ENV=test
           JWT_SECRET=lumora-jest-only-secret
           CLIENT_URL=http://localhost:8080
+          GLOBAL_RATE_LIMIT_MAX=1000
           EOF
-          npm test
+          cd server
+          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' NODE_ENV=test npm test
 
       - name: Run frontend Vitest suite
         run: npm test --prefix client
