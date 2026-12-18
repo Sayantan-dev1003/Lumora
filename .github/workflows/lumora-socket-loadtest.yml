@@ -80,7 +80,7 @@ jobs:
           GLOBAL_RATE_LIMIT_MAX=1000
           EOF
           cd server
-          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' NODE_ENV=test npm test
+          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' NODE_ENV=test GLOBAL_RATE_LIMIT_MAX=1000 npm test
 
       - name: Run frontend Vitest suite
         run: npm test --prefix client
