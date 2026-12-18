@@ -1,9 +1,6 @@
 name: Lumora Socket.IO Load Test
 
 on:
-  push:
-    branches:
-      - chore/lumora-socket-loadtest
   workflow_dispatch:
 
 permissions:
