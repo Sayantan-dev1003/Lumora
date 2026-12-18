@@ -1,15 +1,18 @@
-name: Lumora Socket.IO Load Test
+name: Lumora Comprehensive Test Suite
 
 on:
+  push:
+    branches:
+      - chore/lumora-socket-loadtest
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  socket-loadtest:
+  quality-and-load:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     services:
       postgres:
         image: postgres:16
@@ -25,12 +28,20 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     env:
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/lumora?schema=public
-      JWT_SECRET: lumora-ci-load-test-secret-not-for-production
+      DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=public
+      JWT_SECRET: lumora-isolated-test-secret-not-for-production
       CLIENT_URL: http://localhost:8080
       NODE_ENV: production
       PORT: 5000
       LOADTEST_FIXTURE: /tmp/lumora-loadtest-fixture.json
+      LOADTEST_USERS: 2000
+      LOAD_LEVELS: 100,250,500,1000,1500,2000
+      DENSE_LEVELS: 100,500,1000,1500,2000
+      SOAK_CLIENTS: 500
+      SOAK_SECONDS: 45
+      HTTP_BURST_REQUESTS: 500
+      HTTP_BURST_CONCURRENCY: 50
+      NODE_OPTIONS: --max-old-space-size=4096
     steps:
       - name: Checkout isolated benchmark branch
         uses: actions/checkout@v4
@@ -38,7 +49,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install backend dependencies
         run: npm ci --prefix server
@@ -46,15 +57,53 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --prefix client
 
-      - name: Generate Prisma client and apply migrations
+      - name: Generate Prisma client and apply public schema migrations
         working-directory: server
         run: |
           npx prisma generate
           npx prisma migrate deploy
 
       - name: Build backend
-        working-directory: server
-        run: npm run build
+        run: npm run build --prefix server
+
+      - name: Run backend Jest integration tests on an isolated schema
+        run: |
+          PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d lumora -c 'CREATE SCHEMA IF NOT EXISTS test;'
+          DATABASE_URL='postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test' npx prisma migrate deploy --schema=server/prisma/schema.prisma
+          cat > server/.env.test <<'EOF'
+          DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/lumora?schema=test
+          NODE_ENV=test
+          JWT_SECRET=lumora-jest-only-secret
+          CLIENT_URL=http://localhost:8080
+          EOF
+          npm test --prefix server
+
+      - name: Run frontend Vitest suite
+        run: npm test --prefix client
+
+      - name: Run frontend lint
+        continue-on-error: true
+        run: npm run lint --prefix client
+
+      - name: Build frontend
+        run: npm run build --prefix client
+
+      - name: Capture dependency audit summaries
+        continue-on-error: true
+        run: |
+          npm audit --prefix server --json > /tmp/server-audit.json || true
+          npm audit --prefix client --json > /tmp/client-audit.json || true
+          node - <<'NODE'
+          const fs = require('node:fs');
+          for (const [name, file] of [['backend', '/tmp/server-audit.json'], ['frontend', '/tmp/client-audit.json']]) {
+            try {
+              const audit = JSON.parse(fs.readFileSync(file, 'utf8'));
+              console.log(JSON.stringify({ dependencyTree: name, vulnerabilities: audit.metadata?.vulnerabilities || null }, null, 2));
+            } catch (error) {
+              console.log(JSON.stringify({ dependencyTree: name, parseError: String(error) }));
+            }
+          }
+          NODE
 
       - name: Start API and Socket.IO server
         run: |
@@ -64,7 +113,7 @@ jobs:
 
       - name: Wait for API health check
         run: |
-          for attempt in $(seq 1 45); do
+          for attempt in $(seq 1 60); do
             if curl --fail --silent http://127.0.0.1:5000/health; then
               echo
               exit 0
@@ -74,18 +123,21 @@ jobs:
           cat /tmp/lumora-server.log
           exit 1
 
-      - name: Seed disposable benchmark users and boards
+      - name: Seed synthetic users, regular boards and dense board
         run: node server/scripts/seed-socket-loadtest.cjs
 
-      - name: Run authenticated Socket.IO load test
-        run: node client/loadtest/socket-loadtest.mjs
+      - name: Run comprehensive API, authorization, consistency and Socket.IO stress tests
+        run: node client/loadtest/comprehensive-loadtest.mjs
 
-      - name: Upload benchmark logs
+      - name: Upload complete test reports and server logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lumora-socket-loadtest-logs
+          name: lumora-comprehensive-test-report
           path: |
             /tmp/lumora-server.log
             /tmp/lumora-loadtest-fixture.json
+            /tmp/lumora-comprehensive-summary.json
+            /tmp/server-audit.json
+            /tmp/client-audit.json
           if-no-files-found: ignore

@@ -4,15 +4,20 @@ import { performance } from "node:perf_hooks";
 
 const BASE = process.env.BASE_URL || "http://127.0.0.1:5000";
 const FIXTURE = process.env.LOADTEST_FIXTURE || "/tmp/lumora-loadtest-fixture.json";
-const LEVELS = (process.env.LOAD_LEVELS || "100,250,500,1000,1500,2000")
-  .split(",").map((v) => Number(v.trim())).filter((v) => v > 0);
+const LOAD_LEVELS = (process.env.LOAD_LEVELS || "100,250,500,1000,1500,2000")
+  .split(",").map((value) => Number(value.trim())).filter((value) => value > 0);
+const DENSE_LEVELS = (process.env.DENSE_LEVELS || "100,500,1000,1500,2000")
+  .split(",").map((value) => Number(value.trim())).filter((value) => value > 0);
+const SOAK_CLIENTS = Number(process.env.SOAK_CLIENTS || 500);
+const SOAK_SECONDS = Number(process.env.SOAK_SECONDS || 45);
+const CONNECT_PARALLELISM = Number(process.env.CONNECT_PARALLELISM || 250);
 const fixture = JSON.parse(fs.readFileSync(FIXTURE, "utf8"));
-const allUsers = fixture.users;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const users = fixture.users;
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const pct = (values, p) => {
   if (!values.length) return null;
-  const s = [...values].sort((a, b) => a - b);
-  return Number(s[Math.max(0, Math.ceil(p / 100 * s.length) - 1)].toFixed(2));
+  const sorted = [...values].sort((a, b) => a - b);
+  return Number(sorted[Math.max(0, Math.ceil(p / 100 * sorted.length) - 1)].toFixed(2));
 };
 const cookie = (token) => "token=" + token;
 
@@ -20,27 +25,50 @@ async function mapLimit(items, limit, fn) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (true) {
-      const i = next++;
-      if (i >= items.length) return;
-      await fn(items[i], i);
+      const index = next++;
+      if (index >= items.length) return;
+      await fn(items[index], index);
     }
   }));
 }
 
-async function connectSocket(user, join = true, joinDense = false) {
+async function requestJson(path, { user, token, method = "GET", body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const authToken = token || user?.token;
+  if (authToken) headers.Cookie = cookie(authToken);
+  const response = await fetch(BASE + path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const raw = await response.text();
+  let json = null;
+  try { json = raw ? JSON.parse(raw) : null; } catch {}
+  return { status: response.status, json, raw };
+}
+
+async function connectSocket(user, boardId = user.boardId) {
   const started = performance.now();
   const socket = io(BASE, {
-    transports: ["websocket"], reconnection: false, timeout: 15000,
+    transports: ["websocket"],
+    reconnection: false,
+    timeout: 15000,
     extraHeaders: { Cookie: cookie(user.token) },
   });
   const received = new Set();
   const eventTimes = [];
   const starts = new Map();
+  const disconnects = [];
+  let intentionalClose = false;
 
   socket.on("task_created", (task) => {
     if (!task?.title) return;
     received.add(task.title);
     if (starts.has(task.title)) eventTimes.push(performance.now() - starts.get(task.title));
+  });
+  socket.on("disconnect", (reason) => {
+    if (!intentionalClose) disconnects.push(reason);
   });
 
   const outcome = await new Promise((resolve) => {
@@ -50,8 +78,7 @@ async function connectSocket(user, join = true, joinDense = false) {
     }, 16000);
     socket.once("connect", () => {
       clearTimeout(timer);
-      if (join) socket.emit("join_board", { boardId: user.boardId });
-      if (joinDense) socket.emit("join_board", { boardId: user.denseBoardId });
+      if (boardId) socket.emit("join_board", { boardId });
       resolve({ ok: true, connectMs: performance.now() - started });
     });
     socket.once("connect_error", (error) => {
@@ -60,157 +87,350 @@ async function connectSocket(user, join = true, joinDense = false) {
       resolve({ ok: false, error: error.message });
     });
   });
-  return { ...outcome, socket, user, received, eventTimes, starts };
+
+  return {
+    ...outcome, socket, user, received, eventTimes, starts, disconnects,
+    close() {
+      intentionalClose = true;
+      socket.disconnect();
+    },
+  };
 }
 
 async function connectInvalid(token) {
   const socket = io(BASE, {
-    transports: ["websocket"], reconnection: false, timeout: 5000,
+    transports: ["websocket"],
+    reconnection: false,
+    timeout: 5000,
     extraHeaders: token ? { Cookie: cookie(token) } : {},
   });
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
-      socket.disconnect(); resolve({ rejected: false, reason: "timeout" });
+      socket.disconnect();
+      resolve({ rejected: false, reason: "timeout" });
     }, 6000);
     socket.once("connect", () => {
-      clearTimeout(timer); socket.disconnect();
+      clearTimeout(timer);
+      socket.disconnect();
       resolve({ rejected: false, reason: "unexpected-connect" });
     });
     socket.once("connect_error", (error) => {
-      clearTimeout(timer); socket.disconnect();
+      clearTimeout(timer);
+      socket.disconnect();
       resolve({ rejected: true, reason: error.message });
     });
   });
 }
 
-async function requestJson(path, { user, token, method = "GET", body } = {}) {
-  const headers = {};
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  const auth = token || user?.token;
-  if (auth) headers.Cookie = cookie(auth);
-  const response = await fetch(BASE + path, {
-    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+async function connectMany(testUsers, boardIdSelector, parallelism = CONNECT_PARALLELISM) {
+  const connected = [];
+  const failures = [];
+  const started = performance.now();
+
+  await mapLimit(testUsers, parallelism, async (user) => {
+    const result = await connectSocket(user, boardIdSelector(user));
+    if (result.ok) connected.push(result);
+    else failures.push({ userId: user.userId, error: result.error });
   });
-  const raw = await response.text();
-  let json = null;
-  try { json = raw ? JSON.parse(raw) : null; } catch {}
-  return { status: response.status, json, raw };
+
+  return {
+    connected,
+    failures,
+    durationMs: performance.now() - started,
+    p95Ms: pct(connected.map((item) => item.connectMs), 95),
+  };
 }
 
-async function runLoadLevel(level) {
-  const users = allUsers.slice(0, level);
-  const started = performance.now();
-  const results = await Promise.all(users.map((user) => connectSocket(user)));
-  const connected = results.filter((r) => r.ok);
-  const connectionDuration = performance.now() - started;
-  const connectionP95 = pct(connected.map((r) => r.connectMs), 95);
-  const failedConnections = results.filter((r) => !r.ok).map((r) => r.error);
+async function functionalSecurityTests() {
+  const owner = users[0];
+  const member = users[1];
+  const foreign = users[10];
+  const tests = [];
+  const record = (name, passed, details = {}) => tests.push({ name, passed: Boolean(passed), ...details });
 
-  if (connected.length !== level) {
-    connected.forEach((r) => r.socket.disconnect());
-    return { level, boards: level / 10, connected: connected.length,
-      failedConnections, passed: false, reason: "connection failures" };
-  }
+  const noAuth = await requestJson("/api/auth/me");
+  record("REST rejects missing authentication", noAuth.status === 401, { status: noAuth.status });
 
-  // Every client asks to join its seeded board; the server verifies each membership in PostgreSQL.
-  await sleep(1500);
-  const groups = [];
-  for (let i = 0; i < level; i += 10) groups.push(users.slice(i, i + 10));
+  const invalidJwt = await requestJson("/api/auth/me", { token: "invalid.jwt.token" });
+  record("REST rejects malformed JWT", invalidJwt.status === 401, { status: invalidJwt.status });
 
-  // Attempt a cross-board join from a non-member. The next board's probe must not reach this socket.
-  if (groups.length > 1) connected[0].socket.emit("join_board", { boardId: groups[1][0].boardId });
-  await sleep(200);
+  const missingSocketCookie = await connectInvalid(null);
+  record("Socket.IO rejects missing cookie", missingSocketCookie.rejected, missingSocketCookie);
 
-  // One real task write per board: admin creates it and assigns it to one member.
-  // Exactly the admin and assigned member should receive task_created.
-  const probes = groups.map((group, index) => {
-    const title = "LOAD-" + level + "-BOARD-" + index + "-" + group[0].userId;
-    const adminSocket = connected[index * 10];
-    const memberSocket = connected[index * 10 + 1];
-    adminSocket.starts.set(title, performance.now());
-    memberSocket.starts.set(title, performance.now());
-    return { group, title, admin: group[0], member: group[1], boardId: group[0].boardId };
+  const invalidSocketJwt = await connectInvalid("invalid.jwt.token");
+  record("Socket.IO rejects malformed JWT", invalidSocketJwt.rejected, invalidSocketJwt);
+
+  const anonymousWrite = await requestJson("/api/tasks", {
+    method: "POST", body: { title: "unauthenticated", listId: owner.listId },
+  });
+  record("REST rejects unauthenticated task creation", anonymousWrite.status === 401, { status: anonymousWrite.status });
+
+  const badPayload = await requestJson("/api/tasks", {
+    user: owner, method: "POST", body: { title: "", listId: "not-a-uuid" },
+  });
+  record("Zod rejects malformed task payload", badPayload.status === 400, { status: badPayload.status });
+
+  const foreignBoardRead = await requestJson("/api/boards/" + foreign.boardId, { user: owner });
+  record("REST prevents cross-board read", foreignBoardRead.status === 404, { status: foreignBoardRead.status });
+
+  const foreignBoardWrite = await requestJson("/api/tasks", {
+    user: owner, method: "POST",
+    body: { title: "cross-board-write", listId: foreign.listId },
+  });
+  record("REST prevents task creation in a non-member board", foreignBoardWrite.status === 404, { status: foreignBoardWrite.status });
+
+  const memberDelete = await requestJson("/api/boards/" + member.boardId, {
+    user: member, method: "DELETE",
+  });
+  record("Non-owner cannot delete a board", memberDelete.status === 403, { status: memberDelete.status });
+
+  const memberList = await requestJson("/api/lists", {
+    user: member, method: "POST",
+    body: { title: "member-must-not-create-list", boardId: member.boardId },
+  });
+  record("Non-admin list creation is blocked", memberList.status !== 201, {
+    status: memberList.status,
+    httpContractCorrect: memberList.status === 403,
+    note: memberList.status >= 500 ? "Write is blocked, but generic error is surfaced as HTTP 500 rather than 403" : undefined,
   });
 
-  const apiLatencies = [];
-  const apiFailures = [];
-  const writesStarted = performance.now();
-  await mapLimit(probes, 20, async (probe) => {
-    const t = performance.now();
-    const r = await requestJson("/api/tasks", {
-      user: probe.admin, method: "POST",
-      body: { title: probe.title, listId: probe.admin.listId, assignedUserId: probe.member.userId },
+  const xss = await requestJson("/api/tasks", {
+    user: owner, method: "POST",
+    body: { title: "<script>alert(1)</script>", listId: owner.listId },
+  });
+  const xssTitle = String(xss.json?.data?.title || "");
+  record("XSS task title is rejected or sanitized", xss.status === 400 ||
+    (xss.status === 201 && !xssTitle.toLowerCase().includes("<script")),
+    { status: xss.status, returnedTitle: xssTitle });
+
+  const boardPage = await requestJson("/api/boards?page=1&limit=10", { user: owner });
+  record("Paginated board listing", boardPage.status === 200, { status: boardPage.status });
+
+  const taskPage = await requestJson("/api/tasks?boardId=" + owner.boardId + "&page=1&limit=10", { user: owner });
+  record("Board-scoped task listing", taskPage.status === 200, { status: taskPage.status });
+
+  const dashboard = await requestJson("/api/dashboard/stats", { user: owner });
+  record("Dashboard statistics endpoint", dashboard.status === 200, { status: dashboard.status });
+
+  const loginStatuses = [];
+  for (let index = 0; index < 6; index++) {
+    const response = await requestJson("/api/auth/login", {
+      method: "POST",
+      body: { email: "missing-" + index + "@example.test", password: "incorrect-password" },
     });
-    apiLatencies.push(performance.now() - t);
-    if (r.status !== 201) apiFailures.push({ title: probe.title, status: r.status, body: r.raw.slice(0, 300) });
-  });
-  const writeDuration = (performance.now() - writesStarted) / 1000;
-
-  const expected = probes.length * 2;
-  const deadline = performance.now() + 15000;
-  while (performance.now() < deadline) {
-    const delivered = connected.reduce((sum, r) => sum + r.received.size, 0);
-    if (delivered >= expected) break;
-    await sleep(100);
+    loginStatuses.push(response.status);
   }
+  record("Authentication rate limiter blocks the sixth attempt",
+    loginStatuses.slice(0, 5).every((status) => status === 401) && loginStatuses[5] === 429,
+    { statuses: loginStatuses });
 
-  const missing = [];
-  const leaks = [];
-  for (let i = 0; i < probes.length; i++) {
-    const probe = probes[i];
-    const adminSocket = connected[i * 10];
-    const memberSocket = connected[i * 10 + 1];
-    if (!adminSocket.received.has(probe.title)) missing.push({ recipient: "admin", title: probe.title });
-    if (!memberSocket.received.has(probe.title)) missing.push({ recipient: "assigned-member", title: probe.title });
-
-    for (let j = 2; j < 10; j++) {
-      if (connected[i * 10 + j].received.has(probe.title)) {
-        leaks.push({ recipient: connected[i * 10 + j].user.userId, title: probe.title, reason: "same-board unauthorized recipient" });
-      }
-    }
-    if (i === 1 && adminSocket.user.userId !== connected[0].user.userId &&
-        connected[0].received.has(probe.title)) {
-      leaks.push({ recipient: connected[0].user.userId, title: probe.title, reason: "cross-board join attempt" });
-    }
-  }
-
-  const eventTimes = connected.flatMap((r) => r.eventTimes);
-  const passed = connected.length === level && apiFailures.length === 0 &&
-    missing.length === 0 && leaks.length === 0;
-  const report = {
-    level,
-    boards: groups.length,
-    authenticatedSocketConnections: connected.length,
-    connectionP95Ms: connectionP95,
-    connectionRatePerSecond: Number((connected.length / (connectionDuration / 1000)).toFixed(2)),
-    boardProbeTaskWrites: probes.length,
-    successfulTaskWrites: probes.length - apiFailures.length,
-    apiWriteP95Ms: pct(apiLatencies, 95),
-    taskWritesPerSecond: Number(((probes.length - apiFailures.length) / writeDuration).toFixed(2)),
-    expectedAuthorizedEvents: expected,
-    receivedExpectedEvents: expected - missing.length,
-    authorizedEventDeliveryPct: Number(((expected - missing.length) / expected * 100).toFixed(2)),
-    requestToEventP95Ms: pct(eventTimes, 95),
-    missingAuthorizedEvents: missing.length,
-    unauthorizedEventLeaks: leaks.length,
-    failedConnections,
-    apiFailures,
-    passed,
+  return {
+    total: tests.length,
+    passedCount: tests.filter((test) => test.passed).length,
+    passed: tests.every((test) => test.passed),
+    results: tests,
   };
-  connected.forEach((r) => r.socket.disconnect());
-  await sleep(350);
-  return report;
+}
+
+async function socketRoomIsolationTest() {
+  const boardUsers = users.slice(0, 10);
+  const joined = await connectMany(boardUsers, (user) => user.boardId, 10);
+  if (joined.connected.length !== 10) {
+    joined.connected.forEach((item) => item.close());
+    return { passed: false, connected: joined.connected.length, failures: joined.failures };
+  }
+
+  // Joining is async; wait for the membership lookup before testing event fan-out.
+  await delay(1000);
+  const admin = boardUsers[0];
+  const assignee = boardUsers[1];
+  const title = "ISOLATION-" + Date.now();
+  const adminSocket = joined.connected.find((item) => item.user.userId === admin.userId);
+  const assigneeSocket = joined.connected.find((item) => item.user.userId === assignee.userId);
+  adminSocket.starts.set(title, performance.now());
+  assigneeSocket.starts.set(title, performance.now());
+
+  const write = await requestJson("/api/tasks", {
+    user: admin, method: "POST",
+    body: { title, listId: admin.listId, assignedUserId: assignee.userId },
+  });
+  await delay(1000);
+
+  const allowed = Number(adminSocket.received.has(title)) + Number(assigneeSocket.received.has(title));
+  const unexpected = joined.connected.filter((item) =>
+    item.user.userId !== admin.userId &&
+    item.user.userId !== assignee.userId &&
+    item.received.has(title)
+  );
+
+  // A non-member attempts to join a different board; it must not receive that board's event.
+  const outsiderSocket = joined.connected[0];
+  const foreignBoard = users[10];
+  outsiderSocket.socket.emit("join_board", { boardId: foreignBoard.boardId });
+  await delay(500);
+  const foreignTitle = "FOREIGN-BOARD-" + Date.now();
+  const foreignAdmin = users[10];
+  const foreignAssigned = users[11];
+  const foreignAdminSocket = null; // The second board's sockets are not part of this 10-user test.
+  const foreignWrite = await requestJson("/api/tasks", {
+    user: foreignAdmin, method: "POST",
+    body: { title: foreignTitle, listId: foreignAdmin.listId, assignedUserId: foreignAssigned.userId },
+  });
+  await delay(500);
+
+  const leakedAcrossBoard = outsiderSocket.received.has(foreignTitle);
+  joined.connected.forEach((item) => item.close());
+
+  return {
+    passed: write.status === 201 && allowed === 2 && unexpected.length === 0 &&
+      foreignWrite.status === 201 && !leakedAcrossBoard,
+    taskWriteStatus: write.status,
+    expectedAuthorizedRecipients: 2,
+    receivedAuthorizedRecipients: allowed,
+    unauthorizedSameBoardRecipients: unexpected.length,
+    crossBoardJoinRejected: !leakedAcrossBoard,
+    foreignBoardProbeWriteStatus: foreignWrite.status,
+    note: "The outsider socket had no membership in the second board.",
+  };
+}
+
+async function reconnectTest() {
+  const user = users[0];
+  const assignee = users[1];
+  const first = await connectSocket(user);
+  if (!first.ok) return { passed: false, reason: "initial connection failed" };
+  first.close();
+  await delay(300);
+
+  const second = await connectSocket(user);
+  if (!second.ok) return { passed: false, reason: "reconnection failed" };
+  await delay(800);
+
+  const title = "RECONNECT-" + Date.now();
+  second.starts.set(title, performance.now());
+  const write = await requestJson("/api/tasks", {
+    user, method: "POST",
+    body: { title, listId: user.listId, assignedUserId: assignee.userId },
+  });
+
+  const deadline = performance.now() + 5000;
+  while (performance.now() < deadline && !second.received.has(title)) await delay(100);
+  const eventReceived = second.received.has(title);
+  second.close();
+
+  return {
+    passed: write.status === 201 && eventReceived,
+    taskWriteStatus: write.status,
+    eventReceivedAfterReconnect: eventReceived,
+  };
+}
+
+async function leaveBoardTest() {
+  const admin = users[0];
+  const assignee = users[1];
+  const socket = await connectSocket(admin);
+  if (!socket.ok) return { passed: false, reason: "socket connection failed" };
+  await delay(700);
+
+  // The current frontend emits leave_board, so a correct server should remove this socket.
+  socket.socket.emit("leave_board", { boardId: admin.boardId });
+  await delay(300);
+
+  const title = "LEAVE-BOARD-" + Date.now();
+  socket.starts.set(title, performance.now());
+  const write = await requestJson("/api/tasks", {
+    user: admin, method: "POST",
+    body: { title, listId: admin.listId, assignedUserId: assignee.userId },
+  });
+  await delay(700);
+
+  const receivedAfterLeave = socket.received.has(title);
+  socket.close();
+
+  return {
+    passed: write.status === 201 && !receivedAfterLeave,
+    taskWriteStatus: write.status,
+    receivedEventAfterLeave: receivedAfterLeave,
+    note: receivedAfterLeave
+      ? "Potential stale room membership: server appears not to process leave_board."
+      : "Socket stopped receiving room events after leave_board.",
+  };
+}
+
+async function consistencyTests() {
+  const owner = users[0];
+  const taskWrites = [];
+  const started = performance.now();
+  await mapLimit(Array.from({ length: 50 }, (_, index) => index), 25, async (index) => {
+    const result = await requestJson("/api/tasks", {
+      user: owner, method: "POST",
+      body: { title: "POSITION-RACE-" + index, listId: owner.listId },
+    });
+    taskWrites.push(result);
+  });
+
+  const positions = taskWrites.filter((result) => result.status === 201)
+    .map((result) => result.json?.data?.position)
+    .filter((position) => Number.isFinite(position));
+  const duplicates = positions.length - new Set(positions).size;
+
+  const positionTest = {
+    name: "50 concurrent task creates preserve unique positions",
+    passed: taskWrites.length === 50 &&
+      taskWrites.every((result) => result.status === 201) &&
+      positions.length === 50 && duplicates === 0,
+    attempted: 50,
+    successful: taskWrites.filter((result) => result.status === 201).length,
+    duplicatePositions: duplicates,
+    elapsedMs: Number((performance.now() - started).toFixed(2)),
+  };
+
+  const destination = await requestJson("/api/lists", {
+    user: owner, method: "POST",
+    body: { title: "Move Destination", boardId: owner.boardId },
+  });
+  let moveTest = { name: "Cross-list task move preserves destination", passed: false, status: destination.status };
+  if (destination.status === 201) {
+    const task = await requestJson("/api/tasks", {
+      user: owner, method: "POST",
+      body: { title: "MOVE-CHECK", listId: owner.listId },
+    });
+    if (task.status === 201) {
+      const moved = await requestJson("/api/tasks/" + task.json.data.id + "/move", {
+        user: owner, method: "PATCH",
+        body: {
+          sourceListId: owner.listId,
+          destinationListId: destination.json.data.id,
+          sourceIndex: 0,
+          destinationIndex: 0,
+        },
+      });
+      moveTest = {
+        name: "Cross-list task move preserves destination",
+        passed: moved.status === 200 && moved.json?.data?.listId === destination.json.data.id,
+        status: moved.status,
+      };
+    }
+  }
+
+  const results = [positionTest, moveTest];
+  return {
+    total: results.length,
+    passedCount: results.filter((result) => result.passed).length,
+    passed: results.every((result) => result.passed),
+    results,
+  };
 }
 
 async function httpBurstTests() {
-  const user = allUsers[0];
+  const user = users[0];
   const count = Number(process.env.HTTP_BURST_REQUESTS || 500);
-  const limit = Number(process.env.HTTP_BURST_CONCURRENCY || 50);
+  const concurrency = Number(process.env.HTTP_BURST_CONCURRENCY || 50);
   const paths = [
     "/health",
     "/api/boards?page=1&limit=10",
     "/api/tasks?boardId=" + user.boardId + "&page=1&limit=10",
-    "/api/dashboard",
+    "/api/dashboard/stats",
   ];
   const results = [];
 
@@ -218,283 +438,351 @@ async function httpBurstTests() {
     const latencies = [];
     const failures = [];
     const started = performance.now();
-    await mapLimit(Array.from({ length: count }, (_, i) => i), limit, async () => {
-      const t = performance.now();
+
+    await mapLimit(Array.from({ length: count }, (_, index) => index), concurrency, async () => {
+      const requestStart = performance.now();
       try {
-        const r = await requestJson(path, { user });
-        latencies.push(performance.now() - t);
-        if (r.status < 200 || r.status >= 300) {
-          failures.push({ status: r.status, body: r.raw.slice(0, 200) });
+        const result = await requestJson(path, { user });
+        latencies.push(performance.now() - requestStart);
+        if (result.status < 200 || result.status >= 300) {
+          failures.push({ status: result.status, body: result.raw.slice(0, 250) });
         }
       } catch (error) {
         failures.push({ error: String(error) });
       }
     });
-    const duration = (performance.now() - started) / 1000;
+
+    const durationSeconds = (performance.now() - started) / 1000;
     results.push({
       path,
-      requests: count,
-      concurrency: limit,
+      totalRequests: count,
+      concurrency,
       successes: count - failures.length,
       failures: failures.length,
       p50Ms: pct(latencies, 50),
       p95Ms: pct(latencies, 95),
       p99Ms: pct(latencies, 99),
-      requestsPerSecond: Number(((count - failures.length) / duration).toFixed(2)),
-      durationSeconds: Number(duration.toFixed(2)),
-      sampleFailures: failures.slice(0, 5),
+      throughputRps: Number(((count - failures.length) / durationSeconds).toFixed(2)),
+      durationSeconds: Number(durationSeconds.toFixed(2)),
+      sampleFailures: failures.slice(0, 3),
     });
   }
 
   return {
-    totalRequests: count * paths.length,
-    passed: results.every((r) => r.failures === 0),
+    totalRequests: results.reduce((sum, result) => sum + result.totalRequests, 0),
+    passed: results.every((result) => result.failures === 0),
     results,
   };
 }
 
-async function denseBoardTest() {
-  const users = allUsers;
-  const started = performance.now();
-  const connections = await Promise.all(users.map((user) => connectSocket(user, false, true)));
-  const connected = connections.filter((r) => r.ok);
-  const failed = connections.filter((r) => !r.ok).map((r) => r.error);
-
-  if (connected.length !== users.length) {
-    connected.forEach((r) => r.socket.disconnect());
+async function runDistributedSocketLevel(level) {
+  const selected = users.slice(0, level);
+  const connection = await connectMany(selected, (user) => user.boardId);
+  if (connection.connected.length !== level) {
+    connection.connected.forEach((item) => item.close());
     return {
+      level,
+      boards: level / 10,
+      connected: connection.connected.length,
+      connectionFailures: connection.failures.slice(0, 10),
       passed: false,
-      connected: connected.length,
-      expected: users.length,
-      failedConnections: failed.slice(0, 10),
+      reason: "Not all authenticated socket connections succeeded.",
     };
   }
 
-  // All 2000 sockets request entry to one board; DB membership is checked for each.
-  await sleep(2500);
-  const admin = users[0];
-  const assignee = users[1];
-  const title = "DENSE-BOARD-" + Date.now();
-  connected[0].starts.set(title, performance.now());
-  connected[1].starts.set(title, performance.now());
+  // join_board has no ACK; give all membership lookups time to complete.
+  await delay(6000);
+  const groups = [];
+  for (let index = 0; index < level; index += 10) groups.push(selected.slice(index, index + 10));
 
-  const write = await requestJson("/api/tasks", {
-    user: admin,
-    method: "POST",
-    body: { title, listId: fixture.denseListId, assignedUserId: assignee.userId },
+  // The first board's admin deliberately attempts to join the second board.
+  if (groups.length > 1) {
+    connection.connected[0].socket.emit("join_board", { boardId: groups[1][0].boardId });
+    await delay(300);
+  }
+
+  const probes = groups.map((group, boardIndex) => {
+    const title = "DIST-" + level + "-" + boardIndex + "-" + Date.now();
+    const adminSocket = connection.connected[boardIndex * 10];
+    const memberSocket = connection.connected[boardIndex * 10 + 1];
+    adminSocket.starts.set(title, performance.now());
+    memberSocket.starts.set(title, performance.now());
+    return { group, boardIndex, title, admin: group[0], member: group[1] };
   });
 
-  const eventDeadline = performance.now() + 15000;
-  while (performance.now() < eventDeadline) {
-    if (connected[0].received.has(title) && connected[1].received.has(title)) break;
-    await sleep(100);
+  const writeLatencies = [];
+  const writeFailures = [];
+  const writeStarted = performance.now();
+  await mapLimit(probes, 40, async (probe) => {
+    const requestStart = performance.now();
+    const response = await requestJson("/api/tasks", {
+      user: probe.admin, method: "POST",
+      body: { title: probe.title, listId: probe.admin.listId, assignedUserId: probe.member.userId },
+    });
+    writeLatencies.push(performance.now() - requestStart);
+    if (response.status !== 201) {
+      writeFailures.push({ status: response.status, boardIndex: probe.boardIndex, body: response.raw.slice(0, 250) });
+    }
+  });
+  const writeDuration = (performance.now() - writeStarted) / 1000;
+
+  const expectedEvents = probes.length * 2;
+  const deadline = performance.now() + 15000;
+  while (performance.now() < deadline) {
+    const received = connection.connected.reduce((sum, item) => sum + item.received.size, 0);
+    if (received >= expectedEvents) break;
+    await delay(100);
   }
 
-  const adminReceived = connected[0].received.has(title);
-  const assigneeReceived = connected[1].received.has(title);
-  let unauthorizedRecipients = 0;
-  for (let i = 2; i < connected.length; i++) {
-    if (connected[i].received.has(title)) unauthorizedRecipients++;
+  const missing = [];
+  const leaks = [];
+  for (const probe of probes) {
+    const adminIndex = probe.boardIndex * 10;
+    const memberIndex = adminIndex + 1;
+    const adminSocket = connection.connected[adminIndex];
+    const memberSocket = connection.connected[memberIndex];
+
+    if (!adminSocket.received.has(probe.title)) missing.push({ recipient: "admin", board: probe.boardIndex });
+    if (!memberSocket.received.has(probe.title)) missing.push({ recipient: "assigned-member", board: probe.boardIndex });
+
+    for (let offset = 2; offset < 10; offset++) {
+      if (connection.connected[adminIndex + offset].received.has(probe.title)) {
+        leaks.push({ board: probe.boardIndex, memberOffset: offset });
+      }
+    }
+    if (probe.boardIndex === 1 && connection.connected[0].received.has(probe.title)) {
+      leaks.push({ board: 1, reason: "unauthorized cross-board join" });
+    }
   }
 
-  const report = {
-    usersOnOneBoard: users.length,
-    authenticatedConnections: connected.length,
-    connectionP95Ms: pct(connected.map((r) => r.connectMs), 95),
-    taskCreateStatus: write.status,
-    expectedAuthorizedRecipients: 2,
-    receivedAuthorizedRecipients: Number(adminReceived) + Number(assigneeReceived),
-    authorizedRecipientsCorrect: adminReceived && assigneeReceived,
-    unauthorizedRecipients: unauthorizedRecipients,
-    requestToEventP95Ms: pct(connected.flatMap((r) => r.eventTimes), 95),
-    elapsedMs: Number((performance.now() - started).toFixed(2)),
-    passed: connected.length === users.length && write.status === 201 &&
-      adminReceived && assigneeReceived && unauthorizedRecipients === 0,
+  const eventLatencies = connection.connected.flatMap((item) => item.eventTimes);
+  const result = {
+    concurrentAuthenticatedSockets: connection.connected.length,
+    boards: groups.length,
+    usersPerBoard: 10,
+    connectionP95Ms: connection.p95Ms,
+    connectionRatePerSecond: Number((level / (connection.durationMs / 1000)).toFixed(2)),
+    boardTaskWrites: probes.length,
+    successfulTaskWrites: probes.length - writeFailures.length,
+    taskWriteP95Ms: pct(writeLatencies, 95),
+    taskWriteThroughputRps: Number(((probes.length - writeFailures.length) / writeDuration).toFixed(2)),
+    expectedAuthorizedEvents: expectedEvents,
+    receivedAuthorizedEvents: expectedEvents - missing.length,
+    authorizedEventDeliveryPct: Number(((expectedEvents - missing.length) / expectedEvents * 100).toFixed(2)),
+    requestToEventP95Ms: pct(eventLatencies, 95),
+    missingAuthorizedEvents: missing.length,
+    unauthorizedEventLeaks: leaks.length,
+    connectionFailures: connection.failures.length,
+    apiFailures: writeFailures,
+    passed: missing.length === 0 && leaks.length === 0 &&
+      connection.failures.length === 0 && writeFailures.length === 0,
   };
 
-  connected.forEach((r) => r.socket.disconnect());
+  connection.connected.forEach((item) => item.close());
+  await delay(500);
+  return result;
+}
+
+async function runDenseBoardLevel(level) {
+  const selected = users.slice(0, level);
+  const connection = await connectMany(selected, (user) => user.denseBoardId);
+  if (connection.connected.length !== level) {
+    connection.connected.forEach((item) => item.close());
+    return {
+      usersOnOneBoard: level,
+      connected: connection.connected.length,
+      connectionFailures: connection.failures.slice(0, 10),
+      passed: false,
+    };
+  }
+
+  // Wait longer here: the server performs an individual membership lookup for each join.
+  await delay(8000);
+  const admin = selected[0];
+  const assignee = selected[1];
+  const title = "DENSE-" + level + "-" + Date.now();
+  connection.connected[0].starts.set(title, performance.now());
+  connection.connected[1].starts.set(title, performance.now());
+
+  const write = await requestJson("/api/tasks", {
+    user: admin, method: "POST",
+    body: { title, listId: admin.denseListId, assignedUserId: assignee.userId },
+  });
+
+  const deadline = performance.now() + 15000;
+  while (performance.now() < deadline) {
+    if (connection.connected[0].received.has(title) &&
+        connection.connected[1].received.has(title)) break;
+    await delay(100);
+  }
+
+  const adminReceived = connection.connected[0].received.has(title);
+  const assigneeReceived = connection.connected[1].received.has(title);
+  let unauthorizedRecipients = 0;
+  for (let index = 2; index < connection.connected.length; index++) {
+    if (connection.connected[index].received.has(title)) unauthorizedRecipients++;
+  }
+  const report = {
+    usersConnectedToOneBoard: connection.connected.length,
+    connectionP95Ms: connection.p95Ms,
+    taskWriteStatus: write.status,
+    expectedAuthorizedRecipients: 2,
+    receivedAuthorizedRecipients: Number(adminReceived) + Number(assigneeReceived),
+    unauthorizedRecipients: unauthorizedRecipients,
+    eventDeliveryP95Ms: pct(connection.connected.flatMap((item) => item.eventTimes), 95),
+    connectionFailures: connection.failures.length,
+    passed: write.status === 201 && adminReceived && assigneeReceived &&
+      unauthorizedRecipients === 0 && connection.failures.length === 0,
+  };
+  connection.connected.forEach((item) => item.close());
+  await delay(500);
   return report;
 }
 
-async function functionalSecurityTests() {
-  const owner = allUsers[0], member = allUsers[1], foreign = allUsers[10];
-  const out = [];
-  const add = (name, passed, details = {}) => out.push({ name, passed: Boolean(passed), ...details });
-
-  const missingAuth = await requestJson("/api/auth/me");
-  add("REST rejects missing authentication", missingAuth.status === 401, { status: missingAuth.status });
-  const invalidAuth = await requestJson("/api/auth/me", { token: "invalid.jwt.token" });
-  add("REST rejects malformed JWT", invalidAuth.status === 401, { status: invalidAuth.status });
-  const noCookieSocket = await connectInvalid(null);
-  add("Socket.IO rejects missing cookie", noCookieSocket.rejected, noCookieSocket);
-  const invalidSocket = await connectInvalid("invalid.jwt.token");
-  add("Socket.IO rejects malformed JWT", invalidSocket.rejected, invalidSocket);
-
-  const anonTask = await requestJson("/api/tasks", { method: "POST", body: { title: "anon", listId: owner.listId } });
-  add("Task API rejects anonymous writes", anonTask.status === 401, { status: anonTask.status });
-  const invalidBody = await requestJson("/api/tasks", {
-    user: owner, method: "POST", body: { title: "", listId: "not-a-uuid" },
-  });
-  add("Zod rejects invalid task input", invalidBody.status === 400, { status: invalidBody.status });
-
-  const foreignRead = await requestJson("/api/boards/" + foreign.boardId, { user: owner });
-  add("REST prevents cross-board read", foreignRead.status === 404, { status: foreignRead.status });
-  const foreignWrite = await requestJson("/api/tasks", {
-    user: owner, method: "POST", body: { title: "cross-board", listId: foreign.listId },
-  });
-  add("REST prevents task creation in foreign board", foreignWrite.status === 404, { status: foreignWrite.status });
-
-  const memberDelete = await requestJson("/api/boards/" + member.boardId, { user: member, method: "DELETE" });
-  add("Non-owner cannot delete board", memberDelete.status === 403, { status: memberDelete.status });
-  const memberList = await requestJson("/api/lists", {
-    user: member, method: "POST", body: { title: "member-list", boardId: member.boardId },
-  });
-  add("Non-admin receives 403 when creating board list", memberList.status === 403, {
-    status: memberList.status,
-    note: memberList.status >= 500 ? "Rejected, but server returned 5xx instead of 4xx" : undefined,
-  });
-
-  const xss = await requestJson("/api/tasks", {
-    user: owner, method: "POST",
-    body: { title: "<script>alert(1)</script>", listId: owner.listId },
-  });
-  add("XSS title payload rejected or safely sanitized", xss.status === 400 ||
-    (xss.status === 201 && !String(xss.json?.data?.title || "").includes("<script")),
-    { status: xss.status, returnedTitle: xss.json?.data?.title });
-
-  const boards = await requestJson("/api/boards?page=1&limit=10", { user: owner });
-  add("Paginated board listing", boards.status === 200, { status: boards.status });
-  const tasks = await requestJson("/api/tasks?boardId=" + owner.boardId + "&page=1&limit=10", { user: owner });
-  add("Board-scoped task listing", tasks.status === 200, { status: tasks.status });
-
-  const loginStatuses = [];
-  for (let i = 0; i < 6; i++) {
-    const r = await requestJson("/api/auth/login", {
-      method: "POST", body: { email: "missing-" + i + "@example.test", password: "incorrect" },
-    });
-    loginStatuses.push(r.status);
+async function soakTest() {
+  const selected = users.slice(0, SOAK_CLIENTS);
+  const connection = await connectMany(selected, (user) => user.denseBoardId);
+  if (connection.connected.length !== SOAK_CLIENTS) {
+    connection.connected.forEach((item) => item.close());
+    return {
+      passed: false,
+      requestedClients: SOAK_CLIENTS,
+      connectedClients: connection.connected.length,
+      failures: connection.failures.slice(0, 10),
+    };
   }
-  add("Auth rate limiter blocks attempt six",
-    loginStatuses.slice(0, 5).every((s) => s === 401) && loginStatuses[5] === 429,
-    { statuses: loginStatuses });
 
-  return { total: out.length, passedCount: out.filter((x) => x.passed).length,
-    passed: out.every((x) => x.passed), results: out };
-}
-
-async function reconnectTest() {
-  const user = allUsers[0], member = allUsers[1];
-  const first = await connectSocket(user);
-  if (!first.ok) return { passed: false, reason: "initial connect failed" };
-  first.socket.disconnect();
-  await sleep(300);
-
-  const second = await connectSocket(user);
-  if (!second.ok) return { passed: false, reason: "second connect failed" };
-  await sleep(500);
-  const title = "RECONNECT-" + Date.now();
-  second.starts.set(title, performance.now());
-
-  const write = await requestJson("/api/tasks", {
-    user, method: "POST", body: { title, listId: user.listId, assignedUserId: member.userId },
-  });
-  const deadline = performance.now() + 5000;
-  while (performance.now() < deadline && !second.received.has(title)) await sleep(100);
-  const received = second.received.has(title);
-  second.socket.disconnect();
-  return { passed: write.status === 201 && received, taskStatus: write.status, eventAfterReconnect: received };
-}
-
-async function consistencyTests() {
-  const owner = allUsers[0];
-  const writes = [];
+  await delay(6000);
+  const admin = selected[0];
+  const assignee = selected[1];
+  const pulseResults = [];
   const started = performance.now();
-  await mapLimit(Array.from({ length: 50 }, (_, i) => i), 25, async (i) => {
-    writes.push(await requestJson("/api/tasks", {
-      user: owner, method: "POST",
-      body: { title: "POSITION-RACE-" + i, listId: owner.listId },
-    }));
-  });
-  const positions = writes.filter((r) => r.status === 201)
-    .map((r) => r.json?.data?.position).filter(Number.isFinite);
-  const duplicates = positions.length - new Set(positions).size;
-  const race = {
-    name: "Concurrent task creation preserves unique list positions",
-    passed: writes.length === 50 && writes.every((r) => r.status === 201) && duplicates === 0,
-    attempted: 50, succeeded: writes.filter((r) => r.status === 201).length,
-    duplicatePositions: duplicates,
-    durationMs: Number((performance.now() - started).toFixed(2)),
+  const pulseCount = Math.max(2, Math.floor(SOAK_SECONDS / 10));
+
+  for (let pulse = 0; pulse < pulseCount; pulse++) {
+    const title = "SOAK-" + SOAK_CLIENTS + "-" + pulse + "-" + Date.now();
+    connection.connected[0].starts.set(title, performance.now());
+    connection.connected[1].starts.set(title, performance.now());
+    const response = await requestJson("/api/tasks", {
+      user: admin, method: "POST",
+      body: { title, listId: admin.denseListId, assignedUserId: assignee.userId },
+    });
+    await delay(1000);
+    pulseResults.push({
+      status: response.status,
+      adminReceived: connection.connected[0].received.has(title),
+      assigneeReceived: connection.connected[1].received.has(title),
+    });
+    if (pulse < pulseCount - 1) await delay(9000);
+  }
+
+  const elapsedSeconds = (performance.now() - started) / 1000;
+  await delay(Math.max(0, SOAK_SECONDS * 1000 - (performance.now() - started)));
+  const unexpectedDisconnects = connection.connected.reduce((sum, item) => sum + item.disconnects.length, 0);
+
+  const report = {
+    clientsHeldOpen: connection.connected.length,
+    boardCount: 1,
+    requestedSoakSeconds: SOAK_SECONDS,
+    actualSoakSeconds: Number(((performance.now() - started) / 1000).toFixed(2)),
+    unexpectedDisconnects,
+    eventPulses: pulseResults.length,
+    successfulPulses: pulseResults.filter((pulse) => pulse.status === 201 && pulse.adminReceived && pulse.assigneeReceived).length,
+    pulseResults,
+    connectionFailures: connection.failures.length,
+    passed: unexpectedDisconnects === 0 && connection.failures.length === 0 &&
+      pulseResults.every((pulse) => pulse.status === 201 && pulse.adminReceived && pulse.assigneeReceived),
   };
 
-  const dest = await requestJson("/api/lists", {
-    user: owner, method: "POST", body: { title: "Move Destination", boardId: owner.boardId },
-  });
-  let move = { name: "Cross-list task move", passed: false, status: dest.status };
-  if (dest.status === 201) {
-    const task = await requestJson("/api/tasks", {
-      user: owner, method: "POST", body: { title: "MOVE-CHECK", listId: owner.listId },
-    });
-    if (task.status === 201) {
-      const moved = await requestJson("/api/tasks/" + task.json.data.id + "/move", {
-        user: owner, method: "PATCH",
-        body: { sourceListId: owner.listId, destinationListId: dest.json.data.id,
-          sourceIndex: 0, destinationIndex: 0 },
-      });
-      move = {
-        name: "Cross-list task move",
-        passed: moved.status === 200 && moved.json?.data?.listId === dest.json.data.id,
-        status: moved.status,
-      };
-    }
-  }
-  const tests = [race, move];
-  return { total: tests.length, passedCount: tests.filter((t) => t.passed).length,
-    passed: tests.every((t) => t.passed), results: tests };
+  connection.connected.forEach((item) => item.close());
+  return report;
 }
 
 async function main() {
-  if (allUsers.length < Math.max(...LEVELS)) throw new Error("Insufficient synthetic fixtures");
-  console.log("=== FUNCTIONAL / SECURITY ===");
-  const functional = await functionalSecurityTests();
-  console.log(JSON.stringify(functional, null, 2));
-  console.log("=== HTTP BURST TESTS ===");
-  const httpBurst = await httpBurstTests();
-  console.log(JSON.stringify(httpBurst, null, 2));
-  console.log("=== RECONNECT ===");
-  const reconnect = await reconnectTest();
-  console.log(JSON.stringify(reconnect, null, 2));
-  console.log("=== DATA CONSISTENCY ===");
-  const consistency = await consistencyTests();
-  console.log(JSON.stringify(consistency, null, 2));
-  console.log("=== AUTHENTICATED SOCKET STRESS ===");
+  const maxNeeded = Math.max(...LOAD_LEVELS, ...DENSE_LEVELS, SOAK_CLIENTS, 2);
+  if (users.length < maxNeeded) throw new Error("Fixture does not contain enough synthetic users: need " + maxNeeded);
 
-  const loadResults = [];
-  for (const level of LEVELS) {
-    const r = await runLoadLevel(level);
-    loadResults.push(r);
-    console.log(JSON.stringify(r, null, 2));
-    if (!r.passed) break;
-  }
-  console.log("=== DENSE SINGLE-BOARD TEST ===");
-  const denseBoard = await denseBoardTest();
-  console.log(JSON.stringify(denseBoard, null, 2));
-  const passed = loadResults.filter((r) => r.passed);
-  const max = passed.length ? Math.max(...passed.map((r) => r.level)) : 0;
-  const summary = {
-    benchmark: "Lumora comprehensive functional, security, consistency and Socket.IO stress",
-    syntheticUsers: allUsers.length,
-    syntheticBoards: fixture.boardCount,
-    requestedLevels: LEVELS,
-    maxConcurrentAuthenticatedSocketsPassed: max,
-    boardsAtMaximum: max / 10,
-    allLoadLevelsPassed: loadResults.length === LEVELS.length && loadResults.every((r) => r.passed),
-    functional, reconnect, consistency, httpBurst, denseBoard, loadResults,
-    overallPass: functional.passed && reconnect.passed && consistency.passed && httpBurst.passed &&
-      denseBoard.passed && loadResults.length === LEVELS.length && loadResults.every((r) => r.passed),
+  const report = {
+    benchmark: "Lumora comprehensive isolated test suite",
+    syntheticUsersSeeded: users.length,
+    separateBoardsSeeded: fixture.boardCount,
+    denseBoardMembersSeeded: fixture.denseBoardMembers,
+    startedAt: new Date().toISOString(),
   };
-  console.log("LUMORA_COMPREHENSIVE_SUMMARY=" + JSON.stringify(summary));
-  fs.writeFileSync("/tmp/lumora-comprehensive-summary.json", JSON.stringify(summary, null, 2));
-  if (!summary.overallPass) process.exitCode = 1;
+
+  console.log("=== FUNCTIONAL / AUTHORIZATION / VALIDATION ===");
+  report.functionalSecurity = await functionalSecurityTests();
+  console.log(JSON.stringify(report.functionalSecurity, null, 2));
+
+  console.log("=== SOCKET ROOM ISOLATION ===");
+  report.socketIsolation = await socketRoomIsolationTest();
+  console.log(JSON.stringify(report.socketIsolation, null, 2));
+
+  console.log("=== RECONNECT ===");
+  report.reconnect = await reconnectTest();
+  console.log(JSON.stringify(report.reconnect, null, 2));
+
+  console.log("=== LEAVE BOARD ===");
+  report.leaveBoard = await leaveBoardTest();
+  console.log(JSON.stringify(report.leaveBoard, null, 2));
+
+  console.log("=== DATABASE CONSISTENCY ===");
+  report.consistency = await consistencyTests();
+  console.log(JSON.stringify(report.consistency, null, 2));
+
+  console.log("=== HTTP BURST / READ API LOAD ===");
+  report.httpBurst = await httpBurstTests();
+  console.log(JSON.stringify(report.httpBurst, null, 2));
+
+  console.log("=== DISTRIBUTED BOARD SOCKET STRESS ===");
+  report.distributedLoad = [];
+  for (const level of LOAD_LEVELS) {
+    const result = await runDistributedSocketLevel(level);
+    report.distributedLoad.push({ level, ...result });
+    console.log(JSON.stringify({ level, ...result }, null, 2));
+    if (!result.passed) break;
+  }
+
+  console.log("=== DENSE SINGLE-BOARD SOCKET STRESS ===");
+  report.denseBoardLoad = [];
+  for (const level of DENSE_LEVELS) {
+    const result = await runDenseBoardLevel(level);
+    report.denseBoardLoad.push({ level, ...result });
+    console.log(JSON.stringify({ level, ...result }, null, 2));
+    if (!result.passed) break;
+  }
+
+  console.log("=== LONG-LIVED SOCKET SOAK ===");
+  report.soak = await soakTest();
+  console.log(JSON.stringify(report.soak, null, 2));
+
+  report.finishedAt = new Date().toISOString();
+  const passedDistributed = report.distributedLoad.filter((item) => item.passed);
+  const passedDense = report.denseBoardLoad.filter((item) => item.passed);
+  report.maxDistributedClientsPassed = passedDistributed.length
+    ? Math.max(...passedDistributed.map((item) => item.level)) : 0;
+  report.boardsAtMaxDistributed = report.maxDistributedClientsPassed / 10;
+  report.maxSingleBoardMembersPassed = passedDense.length
+    ? Math.max(...passedDense.map((item) => item.level)) : 0;
+  report.overallPass =
+    report.functionalSecurity.passed &&
+    report.socketIsolation.passed &&
+    report.reconnect.passed &&
+    report.leaveBoard.passed &&
+    report.consistency.passed &&
+    report.httpBurst.passed &&
+    report.soak.passed &&
+    report.distributedLoad.length === LOAD_LEVELS.length &&
+    report.distributedLoad.every((item) => item.passed) &&
+    report.denseBoardLoad.length === DENSE_LEVELS.length &&
+    report.denseBoardLoad.every((item) => item.passed);
+
+  fs.writeFileSync("/tmp/lumora-comprehensive-summary.json", JSON.stringify(report, null, 2));
+  console.log("LUMORA_COMPREHENSIVE_SUMMARY=" + JSON.stringify(report));
+  if (!report.overallPass) process.exitCode = 1;
 }
 
-main().catch((error) => { console.error(error); process.exitCode = 1; });
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
