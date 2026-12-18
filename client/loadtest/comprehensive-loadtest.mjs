@@ -13,7 +13,21 @@ const SOAK_SECONDS = Number(process.env.SOAK_SECONDS || 45);
 const CONNECT_PARALLELISM = Number(process.env.CONNECT_PARALLELISM || 250);
 const fixture = JSON.parse(fs.readFileSync(FIXTURE, "utf8"));
 const users = fixture.users;
+const USERS_PER_BOARD = Number(fixture.usersPerBoard || 10);
+if (!Number.isInteger(USERS_PER_BOARD) || USERS_PER_BOARD < 2) {
+  throw new Error("Fixture usersPerBoard must be an integer >= 2");
+}
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function emitAck(socket, event, payload, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ ok: false, error: "ack-timeout" }), timeoutMs);
+    socket.emit(event, payload, (result) => {
+      clearTimeout(timer);
+      resolve(result && typeof result === "object" ? result : { ok: false, error: "invalid-ack" });
+    });
+  });
+}
 const pct = (values, p) => {
   if (!values.length) return null;
   const sorted = [...values].sort((a, b) => a - b);
@@ -76,10 +90,21 @@ async function connectSocket(user, boardId = user.boardId) {
       socket.disconnect();
       resolve({ ok: false, error: "connect-timeout" });
     }, 16000);
-    socket.once("connect", () => {
+    socket.once("connect", async () => {
       clearTimeout(timer);
-      if (boardId) socket.emit("join_board", { boardId });
-      resolve({ ok: true, connectMs: performance.now() - started });
+      const connectMs = performance.now() - started;
+      if (!boardId) {
+        resolve({ ok: true, connectMs, joined: false });
+        return;
+      }
+
+      const join = await emitAck(socket, "join_board", { boardId }, 7000);
+      if (!join?.ok) {
+        socket.disconnect();
+        resolve({ ok: false, error: "join-rejected:" + (join?.error || "unknown") });
+        return;
+      }
+      resolve({ ok: true, connectMs, joined: true });
     });
     socket.once("connect_error", (error) => {
       clearTimeout(timer);
@@ -123,16 +148,18 @@ async function connectInvalid(token) {
 }
 
 async function connectMany(testUsers, boardIdSelector, parallelism = CONNECT_PARALLELISM) {
-  const connected = [];
+  // Preserve input order: user index is also the fixture's board/member index.
+  const ordered = new Array(testUsers.length);
   const failures = [];
   const started = performance.now();
 
-  await mapLimit(testUsers, parallelism, async (user) => {
+  await mapLimit(testUsers.map((user, index) => ({ user, index })), parallelism, async ({ user, index }) => {
     const result = await connectSocket(user, boardIdSelector(user));
-    if (result.ok) connected.push(result);
-    else failures.push({ userId: user.userId, error: result.error });
+    ordered[index] = result.ok ? result : null;
+    if (!result.ok) failures.push({ userId: user.userId, error: result.error });
   });
 
+  const connected = ordered.filter(Boolean);
   return {
     connected,
     failures,
@@ -188,10 +215,8 @@ async function functionalSecurityTests() {
     user: member, method: "POST",
     body: { title: "member-must-not-create-list", boardId: member.boardId },
   });
-  record("Non-admin list creation is blocked", memberList.status !== 201, {
+  record("Non-admin list creation returns 403", memberList.status === 403, {
     status: memberList.status,
-    httpContractCorrect: memberList.status === 403,
-    note: memberList.status >= 500 ? "Write is blocked, but generic error is surfaced as HTTP 500 rather than 403" : undefined,
   });
 
   const xss = await requestJson("/api/tasks", {
@@ -233,8 +258,8 @@ async function functionalSecurityTests() {
 }
 
 async function socketRoomIsolationTest() {
-  const boardUsers = users.slice(0, 10);
-  const joined = await connectMany(boardUsers, (user) => user.boardId, 10);
+  const boardUsers = users.slice(0, USERS_PER_BOARD);
+  const joined = await connectMany(boardUsers, (user) => user.boardId, USERS_PER_BOARD);
   if (joined.connected.length !== 10) {
     joined.connected.forEach((item) => item.close());
     return { passed: false, connected: joined.connected.length, failures: joined.failures };
@@ -263,15 +288,13 @@ async function socketRoomIsolationTest() {
     item.received.has(title)
   );
 
-  // A non-member attempts to join a different board; it must not receive that board's event.
+  // A non-member attempts to join another board. Require an explicit denial ACK.
   const outsiderSocket = joined.connected[0];
-  const foreignBoard = users[10];
-  outsiderSocket.socket.emit("join_board", { boardId: foreignBoard.boardId });
-  await delay(500);
+  const foreignBoard = users[USERS_PER_BOARD];
+  const joinDenied = await emitAck(outsiderSocket.socket, "join_board", { boardId: foreignBoard.boardId });
   const foreignTitle = "FOREIGN-BOARD-" + Date.now();
-  const foreignAdmin = users[10];
-  const foreignAssigned = users[11];
-  const foreignAdminSocket = null; // The second board's sockets are not part of this 10-user test.
+  const foreignAdmin = users[USERS_PER_BOARD];
+  const foreignAssigned = users[USERS_PER_BOARD + 1];
   const foreignWrite = await requestJson("/api/tasks", {
     user: foreignAdmin, method: "POST",
     body: { title: foreignTitle, listId: foreignAdmin.listId, assignedUserId: foreignAssigned.userId },
@@ -283,14 +306,15 @@ async function socketRoomIsolationTest() {
 
   return {
     passed: write.status === 201 && allowed === 2 && unexpected.length === 0 &&
-      foreignWrite.status === 201 && !leakedAcrossBoard,
+      foreignWrite.status === 201 && joinDenied?.ok === false && !leakedAcrossBoard,
     taskWriteStatus: write.status,
     expectedAuthorizedRecipients: 2,
     receivedAuthorizedRecipients: allowed,
     unauthorizedSameBoardRecipients: unexpected.length,
-    crossBoardJoinRejected: !leakedAcrossBoard,
+    crossBoardJoinDenied: joinDenied?.ok === false,
+    crossBoardJoinError: joinDenied?.error || null,
     foreignBoardProbeWriteStatus: foreignWrite.status,
-    note: "The outsider socket had no membership in the second board.",
+    leakedAcrossBoard,
   };
 }
 
@@ -333,8 +357,8 @@ async function leaveBoardTest() {
   await delay(700);
 
   // The current frontend emits leave_board, so a correct server should remove this socket.
-  socket.socket.emit("leave_board", { boardId: admin.boardId });
-  await delay(300);
+  const leaveAck = await emitAck(socket.socket, "leave_board", { boardId: admin.boardId });
+  await delay(150);
 
   const title = "LEAVE-BOARD-" + Date.now();
   socket.starts.set(title, performance.now());
@@ -348,8 +372,9 @@ async function leaveBoardTest() {
   socket.close();
 
   return {
-    passed: write.status === 201 && !receivedAfterLeave,
+    passed: write.status === 201 && leaveAck?.ok === true && !receivedAfterLeave,
     taskWriteStatus: write.status,
+    leaveAcknowledged: leaveAck?.ok === true,
     receivedEventAfterLeave: receivedAfterLeave,
     note: receivedAfterLeave
       ? "Potential stale room membership: server appears not to process leave_board."
@@ -476,13 +501,14 @@ async function httpBurstTests() {
 }
 
 async function runDistributedSocketLevel(level) {
+  if (level % USERS_PER_BOARD !== 0) throw new Error("LOAD_LEVEL must be divisible by users per board");
   const selected = users.slice(0, level);
   const connection = await connectMany(selected, (user) => user.boardId);
   if (connection.connected.length !== level) {
     connection.connected.forEach((item) => item.close());
     return {
       level,
-      boards: level / 10,
+      boards: level / USERS_PER_BOARD,
       connected: connection.connected.length,
       connectionFailures: connection.failures.slice(0, 10),
       passed: false,
@@ -493,12 +519,15 @@ async function runDistributedSocketLevel(level) {
   // join_board has no ACK; give all membership lookups time to complete.
   await delay(6000);
   const groups = [];
-  for (let index = 0; index < level; index += 10) groups.push(selected.slice(index, index + 10));
+  for (let index = 0; index < level; index += USERS_PER_BOARD) groups.push(selected.slice(index, index + USERS_PER_BOARD));
 
   // The first board's admin deliberately attempts to join the second board.
   if (groups.length > 1) {
-    connection.connected[0].socket.emit("join_board", { boardId: groups[1][0].boardId });
-    await delay(300);
+    const crossBoardJoin = await emitAck(connection.connected[0].socket, "join_board", { boardId: groups[1][0].boardId });
+    if (crossBoardJoin?.ok !== false) {
+      connection.connected.forEach((item) => item.close());
+      return { level, boards: groups.length, passed: false, reason: "Cross-board join was not explicitly denied." };
+    }
   }
 
   const probes = groups.map((group, boardIndex) => {
@@ -537,7 +566,7 @@ async function runDistributedSocketLevel(level) {
   const missing = [];
   const leaks = [];
   for (const probe of probes) {
-    const adminIndex = probe.boardIndex * 10;
+    const adminIndex = probe.boardIndex * USERS_PER_BOARD;
     const memberIndex = adminIndex + 1;
     const adminSocket = connection.connected[adminIndex];
     const memberSocket = connection.connected[memberIndex];
@@ -545,7 +574,7 @@ async function runDistributedSocketLevel(level) {
     if (!adminSocket.received.has(probe.title)) missing.push({ recipient: "admin", board: probe.boardIndex });
     if (!memberSocket.received.has(probe.title)) missing.push({ recipient: "assigned-member", board: probe.boardIndex });
 
-    for (let offset = 2; offset < 10; offset++) {
+    for (let offset = 2; offset < USERS_PER_BOARD; offset++) {
       if (connection.connected[adminIndex + offset].received.has(probe.title)) {
         leaks.push({ board: probe.boardIndex, memberOffset: offset });
       }
@@ -559,7 +588,7 @@ async function runDistributedSocketLevel(level) {
   const result = {
     concurrentAuthenticatedSockets: connection.connected.length,
     boards: groups.length,
-    usersPerBoard: 10,
+    usersPerBoard: USERS_PER_BOARD,
     connectionP95Ms: connection.p95Ms,
     connectionRatePerSecond: Number((level / (connection.durationMs / 1000)).toFixed(2)),
     boardTaskWrites: probes.length,
@@ -706,6 +735,7 @@ async function main() {
     benchmark: "Lumora comprehensive isolated test suite",
     syntheticUsersSeeded: users.length,
     separateBoardsSeeded: fixture.boardCount,
+    usersPerBoard: USERS_PER_BOARD,
     denseBoardMembersSeeded: fixture.denseBoardMembers,
     startedAt: new Date().toISOString(),
   };
@@ -761,7 +791,7 @@ async function main() {
   const passedDense = report.denseBoardLoad.filter((item) => item.passed);
   report.maxDistributedClientsPassed = passedDistributed.length
     ? Math.max(...passedDistributed.map((item) => item.level)) : 0;
-  report.boardsAtMaxDistributed = report.maxDistributedClientsPassed / 10;
+  report.boardsAtMaxDistributed = report.maxDistributedClientsPassed / USERS_PER_BOARD;
   report.maxSingleBoardMembersPassed = passedDense.length
     ? Math.max(...passedDense.map((item) => item.level)) : 0;
   report.overallPass =
