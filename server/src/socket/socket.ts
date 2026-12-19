@@ -45,33 +45,70 @@ export const initSocket = (httpServer: http.Server) => {
   io.on('connection', (socket: Socket) => {
     console.log(`User connected: ${socket.data.userId}`);
 
-    socket.on('join_board', async (data: { boardId: string }) => {
-      try {
-        const { boardId } = data;
-        const userId = socket.data.userId;
+    socket.on(
+      'join_board',
+      async (
+        data: unknown,
+        acknowledge?: (result: { ok: boolean; error?: string }) => void
+      ) => {
+        const boardId =
+          typeof data === 'object' && data !== null && 'boardId' in data
+            ? (data as { boardId?: unknown }).boardId
+            : undefined;
 
-        if (!boardId) {
+        if (typeof boardId !== 'string' || boardId.trim().length === 0 || boardId.length > 128) {
+          acknowledge?.({ ok: false, error: 'invalid_board_id' });
           return;
         }
 
-        // Verify board membership
-        const member = await prisma.boardMember.findFirst({
-          where: {
-            userId,
-            boardId,
-          },
-        });
+        try {
+          const userId = socket.data.userId;
+          const member = await prisma.boardMember.findFirst({
+            where: { userId, boardId },
+            select: { id: true },
+          });
 
-        if (member) {
-          socket.join(boardId);
-          console.log(`User ${userId} joined board ${boardId}`);
-        } else {
-          console.log(`User ${userId} attempted to join board ${boardId} without membership`);
+          if (!member) {
+            acknowledge?.({ ok: false, error: 'not_a_board_member' });
+            return;
+          }
+
+          await socket.join(boardId);
+          acknowledge?.({ ok: true });
+        } catch (error) {
+          console.error('Error joining board:', error);
+          acknowledge?.({ ok: false, error: 'join_failed' });
         }
-      } catch (error) {
-        console.error('Error joining board:', error);
       }
-    });
+    );
+
+    // A client may leave only its own socket from a room. No membership lookup
+    // is needed for leaving: this cannot grant access or affect other sockets.
+    socket.on(
+      'leave_board',
+      async (
+        data: unknown,
+        acknowledge?: (result: { ok: boolean; error?: string }) => void
+      ) => {
+        const boardId =
+          typeof data === 'object' && data !== null && 'boardId' in data
+            ? (data as { boardId?: unknown }).boardId
+            : undefined;
+
+        if (typeof boardId !== 'string' || boardId.trim().length === 0 || boardId.length > 128) {
+          acknowledge?.({ ok: false, error: 'invalid_board_id' });
+          return;
+        }
+
+        try {
+          await socket.leave(boardId);
+          acknowledge?.({ ok: true });
+        } catch (error) {
+          console.error('Error leaving board:', error);
+          acknowledge?.({ ok: false, error: 'leave_failed' });
+        }
+      }
+    );
 
     socket.on('disconnect', () => {
       console.log('User disconnected');

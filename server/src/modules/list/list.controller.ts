@@ -15,6 +15,12 @@ export const createList = async (req: Request, res: Response, next: NextFunction
             return;
         }
 
+        const isAdmin = await boardService.isBoardAdmin(userId, boardId);
+        if (!isAdmin) {
+            res.status(403).json({ success: false, message: "Only board admins can create lists" });
+            return;
+        }
+
         const list = await listService.createList(userId, { title, boardId });
 
         return successResponse(res, list, "List created successfully", undefined, 201);

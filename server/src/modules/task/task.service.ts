@@ -8,7 +8,14 @@ import { canEditTask } from "../../utils/permissions";
 
 export const createTask = async (userId: string, input: CreateTaskInput) => {
     const result = await prisma.$transaction(async (tx) => {
-        // Determine next position
+        // Serialize task creation per list. A transaction alone does not prevent
+        // concurrent MAX(position)+1 reads from selecting the same position.
+        // The list row is the stable lock target; values remain parameterized.
+        await tx.$queryRaw<Array<{ id: string }>>`
+            SELECT "id" FROM "List" WHERE "id" = ${input.listId} FOR UPDATE
+        `;
+
+        // Determine next position after acquiring the list lock.
         const maxPosition = await tx.task.aggregate({
             where: { listId: input.listId },
             _max: { position: true },
